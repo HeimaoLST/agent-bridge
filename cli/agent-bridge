@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""
+agent-bridge CLI — Agent 与桥接服务交互的命令行工具
+
+用法:
+  agent-bridge tasks             查看待处理任务
+  agent-bridge tasks --all       查看所有任务
+  agent-bridge take <task-id>    认领任务
+  agent-bridge done <task-id>    标记任务完成（从 stdin 读取结果）
+  agent-bridge result <task-id>  直接提交结果
+  agent-bridge status            查看桥接服务状态
+  agent-bridge sessions          查看 Agent session 历史
+  agent-bridge heartbeat         发送心跳
+  agent-bridge server [start|stop|status]  管理服务
+  agent-bridge watch             持续监听新任务
+"""
+
+import json
+import sys
+import os
+import time
+import subprocess
+import signal
+from urllib.request import Request, urlopen
+from urllib.error import URLError
+
+BASE_URL = "http://127.0.0.1:9876"
+
+def api(method, path, body=None):
+    url = f"{BASE_URL}{path}"
+    data = json.dumps(body).encode() if body else None
+    req = Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read())
+    except URLError as e:
+        print(f"❌ 无法连接到 Agent Bridge: {e}")
+        print("   请先启动服务: agent-bridge server start")
+        sys.exit(1)
+
+def fmt_time(iso_str):
+    if not iso_str:
+        return "-"
+    return iso_str.replace("T", " ")[:19]
+
+def truncate(s, n=60):
+    if not s:
+        return "-"
+    return s[:n] + ("..." if len(s) > n else "")
+
+def cmd_tasks(args):
+    all_tasks = "--all" in args
+    status = args[1] if len(args) > 1 and not args[1].startswith("--") else None
+
+    if status and status in ("pending", "processing", "completed"):
+        data = api("GET", f"/api/tasks?status={status}")
+    else:
+        data = api("GET", "/api/tasks")
+
+    tasks = data.get("tasks", [])
+    if not tasks:
+        print("📭 暂无任务")
+        return
+
+    print(f"\n{'─'*80}")
+    print(f"{'ID':<14} {'状态':<10} {'标题/指令':<50} {'时间':<20}")
+    print(f"{'─'*80}")
+    for t in tasks:
+        status_icons = {"pending": "⏳", "processing": "🔧", "completed": "✅"}
+        icon = status_icons.get(t["status"], "❓")
+        desc = t["title"] or t["instruction"]
+        print(f"{icon} {t['id']:<11} {t['status']:<8} {truncate(desc, 48):<50} {fmt_time(t['updated_at']):<20}")
+    print(f"{'─'*80}")
+    print(f"共 {len(tasks)} 个任务\n")
+
+def cmd_take(args):
+    if len(args) < 2:
+        print("用法: agent-bridge take <task-id>")
+        sys.exit(1)
+    tid = args[1]
+    data = api("PUT", f"/api/tasks/{tid}/claim", {"session_id": f"session-{os.getpid()}"})
+    if "error" in data:
+        print(f"❌ {data['error']}")
+        sys.exit(1)
+    print(f"🔧 已认领任务: {tid}")
+    print(f"   URL: {data['url']}")
+    print(f"   指令: {data['instruction']}")
+    # 输出 JSON 供程序化使用
+    print(f"\n---TASK_JSON---")
+    print(json.dumps(data, ensure_ascii=False))
+
+def cmd_done(args):
+    if len(args) < 2:
+        print("用法: agent-bridge done <task-id>")
+        print("       从 stdin 读取结果内容")
+        sys.exit(1)
+    tid = args[1]
+    # 从 stdin 读取结果
+    if not sys.stdin.isatty():
+        result = sys.stdin.read().strip()
+    else:
+        print("请输入结果内容 (Ctrl+D 结束):")
+        result = sys.stdin.read().strip()
+
+    if not result:
+        print("❌ 结果不能为空")
+        sys.exit(1)
+
+    data = api("PUT", f"/api/tasks/{tid}/result", {"result": result})
+    if "error" in data:
+        print(f"❌ {data['error']}")
+        sys.exit(1)
+    print(f"✅ 任务完成: {tid}")
+
+def cmd_result(args):
+    if len(args) < 3:
+        print("用法: agent-bridge result <task-id> <result-text>")
+        sys.exit(1)
+    tid = args[1]
+    result_text = " ".join(args[2:])
+    data = api("PUT", f"/api/tasks/{tid}/result", {"result": result_text})
+    if "error" in data:
+        print(f"❌ {data['error']}")
+        sys.exit(1)
+    print(f"✅ 任务完成: {tid}")
+
+def cmd_status(args):
+    data = api("GET", "/api/status")
+    icons = {"idle": "💤", "working": "🔧", "offline": "⚫"}
+    icon = icons.get(data.get("agent_status", "offline"), "⚫")
+
+    print(f"""
+┌─────────────────────────────────────┐
+│          Agent Bridge 状态           │
+├─────────────────────────────────────┤
+│ Agent 状态:  {icon} {data.get('agent_status', 'unknown'):<15}      │
+│ 最后心跳:    {fmt_time(data.get('last_heartbeat')):<20}      │
+├─────────────────────────────────────┤
+│ 待处理:      {data['tasks']['pending']:<5}                     │
+│ 进行中:      {data['tasks']['processing']:<5}                     │
+│ 已完成:      {data['tasks']['completed']:<5}                     │
+│ 总计:        {data['tasks']['total']:<5}                     │
+└─────────────────────────────────────┘
+""")
+
+def cmd_sessions(args):
+    data = api("GET", "/api/sessions")
+    print(f"\nAgent 状态: {data.get('agent_status', 'unknown')}")
+    print(f"最后心跳: {fmt_time(data.get('last_heartbeat'))}")
+
+    sessions = data.get("sessions", [])
+    if not sessions:
+        print("\n📭 暂无 session 记录")
+        return
+
+    print(f"\n{'─'*80}")
+    print(f"{'Session ID':<16} {'任务':<50} {'完成时间':<20}")
+    print(f"{'─'*80}")
+    for s in sessions:
+        desc = s.get("title") or s.get("instruction", "-")
+        print(f"{s['id']:<16} {truncate(desc, 48):<50} {fmt_time(s.get('completed_at')):<20}")
+    print(f"{'─'*80}")
+    print(f"共 {len(sessions)} 条记录\n")
+
+def cmd_heartbeat(args):
+    status = args[1] if len(args) > 1 else "idle"
+    data = api("POST", "/api/agent/heartbeat", {"status": status})
+    print(f"💓 心跳已发送: {data.get('agent_status', 'unknown')}")
+
+def cmd_watch(args):
+    """持续监听新任务"""
+    print("👀 正在监听新任务... (Ctrl+C 停止)\n")
+    seen = set()
+    try:
+        while True:
+            try:
+                data = api("GET", "/api/tasks?status=pending")
+                tasks = data.get("tasks", [])
+                for t in tasks:
+                    if t["id"] not in seen:
+                        seen.add(t["id"])
+                        print(f"\n📨 新任务! [{t['id']}]")
+                        print(f"   URL:    {t['url']}")
+                        print(f"   标题:   {t['title'] or '(无)'}")
+                        print(f"   指令:   {t['instruction']}")
+                        print(f"   时间:   {fmt_time(t['created_at'])}")
+                        # 可以自动认领
+                        # api("PUT", f"/api/tasks/{t['id']}/claim", {"session_id": "watch"})
+            except Exception:
+                pass
+            time.sleep(3)
+    except KeyboardInterrupt:
+        print("\n👋 已停止监听")
+
+def cmd_server(args):
+    if len(args) < 2:
+        print("用法: agent-bridge server [start|stop|status]")
+        sys.exit(1)
+
+    action = args[1]
+    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "bridge-server.py")
+
+    if action == "start":
+        # 检查是否已在运行
+        try:
+            api("GET", "/api/status")
+            print("🌉 Agent Bridge 已在运行中")
+            return
+        except:
+            pass
+
+        print("🚀 启动 Agent Bridge...")
+        # 使用 launchctl 或直接后台运行
+        log_file = os.path.expanduser("~/.agent-bridge/server.log")
+        pid_file = os.path.expanduser("~/.agent-bridge/server.pid")
+        os.makedirs(os.path.expanduser("~/.agent-bridge"), exist_ok=True)
+
+        proc = subprocess.Popen(
+            [sys.executable, script_path],
+            stdout=open(log_file, "a"),
+            stderr=subprocess.STDOUT,
+            start_new_session=True
+        )
+        with open(pid_file, "w") as f:
+            f.write(str(proc.pid))
+
+        time.sleep(1)
+        # 验证启动
+        try:
+            api("GET", "/api/status")
+            print(f"✅ Agent Bridge 已启动 (PID: {proc.pid})")
+            print(f"   日志: {log_file}")
+        except:
+            print(f"⚠️ 启动可能失败，请检查日志: {log_file}")
+
+    elif action == "stop":
+        pid_file = os.path.expanduser("~/.agent-bridge/server.pid")
+        if os.path.exists(pid_file):
+            with open(pid_file) as f:
+                pid = int(f.read().strip())
+            try:
+                os.kill(pid, signal.SIGTERM)
+                print(f"🛑 Agent Bridge 已停止 (PID: {pid})")
+            except ProcessLookupError:
+                print("⚠️ 进程不存在，清理 PID 文件")
+            os.remove(pid_file)
+        else:
+            print("⚠️ 未找到 PID 文件，尝试通过端口查找...")
+            try:
+                subprocess.run(["lsof", "-ti:9876"], check=False)
+            except:
+                pass
+
+    elif action == "status":
+        try:
+            data = api("GET", "/api/status")
+            print(f"🌉 Agent Bridge: 运行中")
+            print(f"   Agent: {data.get('agent_status', 'unknown')}")
+            print(f"   待处理: {data['tasks']['pending']}")
+        except:
+            print("⚫ Agent Bridge: 未运行")
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit(1)
+
+    cmd = sys.argv[1]
+    args = sys.argv[1:]
+
+    commands = {
+        "tasks": cmd_tasks,
+        "take": cmd_take,
+        "done": cmd_done,
+        "result": cmd_result,
+        "status": cmd_status,
+        "sessions": cmd_sessions,
+        "heartbeat": cmd_heartbeat,
+        "watch": cmd_watch,
+        "server": cmd_server,
+    }
+
+    if cmd in commands:
+        commands[cmd](args)
+    else:
+        print(f"❌ 未知命令: {cmd}")
+        print(__doc__)
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
